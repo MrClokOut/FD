@@ -1,5 +1,5 @@
 <script setup>
-import qr from 'src/components/icons/qr.svg'
+
   function startGame() {
     document.getElementById('one').style.display = 'none';
     document.getElementById('two').style.display = 'flex';
