@@ -3,7 +3,7 @@ name: Deploy Vue Vite to Pages
 on:
   # Запускать при пуше в ветку main
   push:
-    branches: ['main']
+    branches: ['master']
   # Позволяет запускать вручную из вкладки Actions
   workflow_dispatch:
 
