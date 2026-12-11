@@ -1,4 +1,5 @@
 <script setup>
+import qr from 'src/components/icons/qr.svg'
   function startGame() {
     document.getElementById('one').style.display = 'none';
     document.getElementById('two').style.display = 'flex';
@@ -154,7 +155,7 @@ function playAgain() {
       <p class="h">Подключение к игре</p>
     </div>
     <div class="qr">
-      <img src="./components/icons/qr.png" alt="">
+      <img src="/src/components/icons/qr.svg" alt="">
     </div>
     <button @click="startGame()">Начать игру</button>
   </div>
