@@ -6,10 +6,8 @@ import { doc, onSnapshot, setDoc, addDoc, collection, updateDoc, increment } fro
 // ==========================================
 // 1. СОСТОЯНИЕ ИГРЫ
 // ==========================================
-const hostScreen = ref('vhod'); // 'vhod', 'bebe', 'itogi'
-const gameState = ref('welcome'); // 'welcome', 'settings', 'roll', 'wait', 'results'
-
-// Ссылка на документ в базе для синхронизации
+const hostScreen = ref('vhod');
+const gameState = ref('welcome');
 const gameDocRef = doc(db, 'game', 'status');
 
 const playerName = ref('');
@@ -22,17 +20,19 @@ const teams = [
 ];
 
 const playersList = ref([]);
-const lastRoll = ref(0); // Результат последнего броска игрока
-const movesList = ref([]);
+const teamsList = ref([]);
+const lastRoll = ref(0);
 const playerDocId = ref(null);
+
 // ==========================================
 // 2. СИНХРОНИЗАЦИЯ С FIREBASE
 // ==========================================
-let unsubscribe = null;
+let unsubscribeGame = null;
+let unsubscribePlayers = null;
+let unsubscribeTeams = null;
 
 onMounted(() => {
-  // 1. Слушаем статус игры
-  unsubscribe = onSnapshot(gameDocRef, (doc) => {
+  unsubscribeGame = onSnapshot(gameDocRef, (doc) => {
     if (doc.exists()) {
       const data = doc.data();
       if (data.status === 'playing') {
@@ -41,24 +41,25 @@ onMounted(() => {
     }
   });
 
-  // 2. Слушаем список игроков (чтобы показывать на ПК)
   const playersRef = collection(db, 'players');
-  onSnapshot(playersRef, (snapshot) => {
+  unsubscribePlayers = onSnapshot(playersRef, (snapshot) => {
     playersList.value = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
   });
 
-  const movesRef = collection(db, 'moves');
-  onSnapshot(movesRef, (snapshot) => {
-    movesList.value = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+  const teamsRef = collection(db, 'teams');
+  unsubscribeTeams = onSnapshot(teamsRef, (snapshot) => {
+    teamsList.value = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
   });
 });
 
 onUnmounted(() => {
-  if (unsubscribe) unsubscribe();
+  if (unsubscribeGame) unsubscribeGame();
+  if (unsubscribePlayers) unsubscribePlayers();
+  if (unsubscribeTeams) unsubscribeTeams();
 });
 
 // ==========================================
-// 3. ЛОГИКА ЭКРАНОВ
+// 3. ЛОГИКА
 // ==========================================
 async function startHostGame() {
   hostScreen.value = 'bebe';
@@ -70,18 +71,11 @@ function startItogi() {
 }
 
 async function startGameMobile() {
-  if (!playerName.value.trim()) {
-    alert('Введите имя');
-    return;
-  }
-  if (!selectedTeam.value) {
-    alert('Выберите команду');
-    return;
-  }
+  if (!playerName.value.trim()) { alert('Введите имя'); return; }
+  if (!selectedTeam.value) { alert('Выберите команду'); return; }
 
   try {
-    // Отправляем данные игрока в коллекцию 'players'
-    await addDoc(collection(db, 'players'), {
+    const docRef = await addDoc(collection(db, 'players'), {
       name: playerName.value,
       teamId: selectedTeam.value,
       joinedAt: new Date(),
@@ -90,14 +84,10 @@ async function startGameMobile() {
     });
     playerDocId.value = docRef.id;
     gameState.value = 'roll';
-
-    // Переключаем экран на бросок кубика
   } catch (error) {
     console.error("Ошибка при сохранении игрока: ", error);
-    alert("Не удалось подключиться к базе. Проверьте консоль.");
   }
 }
-
 
 async function rollDice() {
   gameState.value = 'wait';
@@ -105,7 +95,6 @@ async function rollDice() {
   lastRoll.value = diceResult;
 
   try {
-    // 1. Записываем ход в историю
     await addDoc(collection(db, 'moves'), {
       playerName: playerName.value,
       teamId: selectedTeam.value,
@@ -113,13 +102,10 @@ async function rollDice() {
       timestamp: new Date()
     });
 
-    // 2. Двигаем фишку игрока (обновляем его position)
-    if (playerDocId.value) {
-      const playerRef = doc(db, 'players', playerDocId.value);
-      await updateDoc(playerRef, {
-        position: increment(diceResult) // Прибавляем выпавшее число к текущей позиции
-      });
-    }
+    const teamRef = doc(db, 'teams', selectedTeam.value.toString());
+    await updateDoc(teamRef, {
+      position: increment(diceResult)
+    });
 
     setTimeout(() => {
       gameState.value = 'results';
@@ -130,106 +116,300 @@ async function rollDice() {
     gameState.value = 'roll';
   }
 }
+
+// Цвета для фишек
+function getTeamColorName(teamId) {
+  const id = Number(teamId);
+  if (id === 1) return 'yellow';
+  if (id === 2) return 'green';
+  if (id === 3) return 'blue';
+  if (id === 4) return 'red';
+  return 'white';
+}
 </script>
 
 <template>
-  <!-- ========================================== -->
-  <!-- ЭКРАНЫ ВЕДУЩЕГО (Проектор/ПК)              -->
-  <!-- ========================================== -->
-
-  <!-- 1. Экран подключения (QR) -->
+  <!-- ЭКРАН ВЕДУЩЕГО (QR) -->
   <div v-if="hostScreen === 'vhod'" class="vhod">
     <div class="plashka">
       <p class="h">Подключение к игре</p>
     </div>
-    <div class="qr">
-      <img src="./components/icons/qr.svg" alt="" width="95%" height="95%">
-    </div>
+    <div class="qr"><img src="./components/icons/qr.svg" alt="" width="95%" height="95%"></div>
     <button @click="startHostGame()">Начать игру</button>
   </div>
 
-  <!-- 2. Игровое поле (Точно как на макете) -->
+  <!-- ИГРОВОЕ ПОЛЕ -->
   <div v-if="hostScreen === 'bebe'" class="bebe">
     <div class="container-left">
 
       <div class="pole">
         <!-- ВЕРХНИЙ РЯД (13 клеток) -->
-        <div class="row top-row">
-          <div class="cell corner pole-start"></div>
-          <div class="cell h-cell pole-white"></div>
-          <div class="cell h-cell pole-white"></div>
-          <div class="cell h-cell pole-green"><img src="./components/icons/im.png" alt=""></div>
-          <div class="cell h-cell pole-yelow"><img src="./components/icons/im3.png" alt=""></div>
-          <div class="cell h-cell pole-red"><img src="./components/icons/im5.png" alt=""></div>
-          <div class="cell h-cell pole-green"><img src="./components/icons/im.png" alt=""></div>
-          <div class="cell h-cell pole-green"><img src="./components/icons/im.png" alt=""></div>
-          <div class="cell h-cell pole-gray"><img src="./components/icons/im1.png" alt=""></div>
-          <div class="cell h-cell pole-yelow"><img src="./components/icons/im3.png" alt=""></div>
-          <div class="cell h-cell pole-green"><img src="./components/icons/im.png" alt=""></div>
-          <div class="cell h-cell pole-white"></div>
-          <div class="cell corner pole-purple"><img src="./components/icons/im4.png" alt=""></div>
+        <div class="top-row">
+          <!-- 0 -->
+          <div class="cell corner pole-start">
+  <div v-for="t in teamsList.filter(x => Number(x.position) === 0)" :key="'t0-'+t.id" class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+</div>
+          <!-- 1 -->
+          <div class="cell edge-h pole-white">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 1)" :key="'t1-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 2 -->
+          <div class="cell edge-h pole-white">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 2)" :key="'t2-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 3 -->
+          <div class="cell edge-h pole-green"><img src="./components/icons/im.png">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 3)" :key="'t3-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 4 -->
+          <div class="cell edge-h pole-yelow"><img src="./components/icons/im3.png">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 4)" :key="'t4-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 5 -->
+          <div class="cell edge-h pole-red"><img src="./components/icons/im5.png">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 5)" :key="'t5-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 6 -->
+          <div class="cell edge-h pole-green"><img src="./components/icons/im.png">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 6)" :key="'t6-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 7 -->
+          <div class="cell edge-h pole-green"><img src="./components/icons/im.png">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 7)" :key="'t7-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 8 -->
+          <div class="cell edge-h pole-gray"><img src="./components/icons/im1.png">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 8)" :key="'t8-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 9 -->
+          <div class="cell edge-h pole-yelow"><img src="./components/icons/im3.png">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 9)" :key="'t9-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 10 -->
+          <div class="cell edge-h pole-green"><img src="./components/icons/im.png">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 10)" :key="'t10-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 11 -->
+          <div class="cell edge-h pole-white">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 11)" :key="'t11-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 12 -->
+          <div class="cell corner pole-purple"><img src="./components/icons/im4.png">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 12)" :key="'t12-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
         </div>
 
-        <!-- ЦЕНТРАЛЬНАЯ ЧАСТЬ (Левая колонка, колесо, правая колонка) -->
+        <!-- ЦЕНТРАЛЬНАЯ ЧАСТЬ -->
         <div class="middle-section">
-          <!-- ЛЕВАЯ КОЛОНКА (11 клеток) -->
+          <!-- ЛЕВАЯ КОЛОНКА (снизу вверх: 47-37) -->
           <div class="col left-col">
-            <div class="cell v-cell pole-white"></div>
-            <div class="cell v-cell pole-gray"><img src="./components/icons/im1.png" alt=""></div>
-            <div class="cell v-cell pole-green"><img src="./components/icons/im.png" alt=""></div>
-            <div class="cell v-cell pole-white"></div>
-            <div class="cell v-cell pole-green"><img src="./components/icons/im.png" alt=""></div>
-            <div class="cell v-cell pole-yelow"><img src="./components/icons/im3.png" alt=""></div>
-            <div class="cell v-cell pole-red"><img src="./components/icons/im5.png" alt=""></div>
-            <div class="cell v-cell pole-green"><img src="./components/icons/im.png" alt=""></div>
-            <div class="cell v-cell pole-yelow"><img src="./components/icons/im3.png" alt=""></div>
-            <div class="cell v-cell pole-green"><img src="./components/icons/im.png" alt=""></div>
-            <div class="cell v-cell pole-white"></div>
+            <!-- 47 -->
+            <div class="cell edge-v pole-white">
+              <div v-for="t in teamsList.filter(x => Number(x.position) === 47)" :key="'t47-' + t.id"
+                class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+            </div>
+            <!-- 46 -->
+            <div class="cell edge-v pole-gray"><img src="./components/icons/im1.png">
+              <div v-for="t in teamsList.filter(x => Number(x.position) === 46)" :key="'t46-' + t.id"
+                class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+            </div>
+            <!-- 45 -->
+            <div class="cell edge-v pole-green"><img src="./components/icons/im.png">
+              <div v-for="t in teamsList.filter(x => Number(x.position) === 45)" :key="'t45-' + t.id"
+                class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+            </div>
+            <!-- 44 -->
+            <div class="cell edge-v pole-white">
+              <div v-for="t in teamsList.filter(x => Number(x.position) === 44)" :key="'t44-' + t.id"
+                class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+            </div>
+            <!-- 43 -->
+            <div class="cell edge-v pole-green"><img src="./components/icons/im.png">
+              <div v-for="t in teamsList.filter(x => Number(x.position) === 43)" :key="'t43-' + t.id"
+                class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+            </div>
+            <!-- 42 -->
+            <div class="cell edge-v pole-yelow"><img src="./components/icons/im3.png">
+              <div v-for="t in teamsList.filter(x => Number(x.position) === 42)" :key="'t42-' + t.id"
+                class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+            </div>
+            <!-- 41 -->
+            <div class="cell edge-v pole-red"><img src="./components/icons/im5.png">
+              <div v-for="t in teamsList.filter(x => Number(x.position) === 41)" :key="'t41-' + t.id"
+                class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+            </div>
+            <!-- 40 -->
+            <div class="cell edge-v pole-green"><img src="./components/icons/im.png">
+              <div v-for="t in teamsList.filter(x => Number(x.position) === 40)" :key="'t40-' + t.id"
+                class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+            </div>
+            <!-- 39 -->
+            <div class="cell edge-v pole-yelow"><img src="./components/icons/im3.png">
+              <div v-for="t in teamsList.filter(x => Number(x.position) === 39)" :key="'t39-' + t.id"
+                class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+            </div>
+            <!-- 38 -->
+            <div class="cell edge-v pole-green"><img src="./components/icons/im.png">
+              <div v-for="t in teamsList.filter(x => Number(x.position) === 38)" :key="'t38-' + t.id"
+                class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+            </div>
+            <!-- 37 -->
+            <div class="cell edge-v pole-white">
+              <div v-for="t in teamsList.filter(x => Number(x.position) === 37)" :key="'t37-' + t.id"
+                class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+            </div>
           </div>
 
-          <!-- ЦЕНТР (Колесо) -->
+          <!-- КОЛЕСО -->
           <div class="center-area">
-            <div class="koleso"><img src="./components/icons/kleso.png" alt=""></div>
+            <img class="wheel-img" src="./components/icons/kleso.png" alt="">
           </div>
 
-          <!-- ПРАВАЯ КОЛОНКА (11 клеток) -->
+          <!-- ПРАВАЯ КОЛОНКА (сверху вниз: 13-23) -->
           <div class="col right-col">
-            <div class="cell v-cell pole-yelow"><img src="./components/icons/im3.png" alt=""></div>
-            <div class="cell v-cell pole-white"></div>
-            <div class="cell v-cell pole-green"><img src="./components/icons/im.png" alt=""></div>
-            <div class="cell v-cell pole-white"></div>
-            <div class="cell v-cell pole-green"><img src="./components/icons/im.png" alt=""></div>
-            <div class="cell v-cell pole-red"><img src="./components/icons/im5.png" alt=""></div>
-            <div class="cell v-cell pole-green"><img src="./components/icons/im.png" alt=""></div>
-            <div class="cell v-cell pole-white"></div>
-            <div class="cell v-cell pole-yelow"><img src="./components/icons/im3.png" alt=""></div>
-            <div class="cell v-cell pole-gray"><img src="./components/icons/im1.png" alt=""></div>
-            <div class="cell v-cell pole-green"><img src="./components/icons/im.png" alt=""></div>
+            <!-- 13 -->
+            <div class="cell edge-v pole-yelow"><img src="./components/icons/im3.png">
+              <div v-for="t in teamsList.filter(x => Number(x.position) === 13)" :key="'t13-' + t.id"
+                class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+            </div>
+            <!-- 14 -->
+            <div class="cell edge-v pole-white">
+              <div v-for="t in teamsList.filter(x => Number(x.position) === 14)" :key="'t14-' + t.id"
+                class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+            </div>
+            <!-- 15 -->
+            <div class="cell edge-v pole-green"><img src="./components/icons/im.png">
+              <div v-for="t in teamsList.filter(x => Number(x.position) === 15)" :key="'t15-' + t.id"
+                class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+            </div>
+            <!-- 16 -->
+            <div class="cell edge-v pole-white">
+              <div v-for="t in teamsList.filter(x => Number(x.position) === 16)" :key="'t16-' + t.id"
+                class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+            </div>
+            <!-- 17 -->
+            <div class="cell edge-v pole-green"><img src="./components/icons/im.png">
+              <div v-for="t in teamsList.filter(x => Number(x.position) === 17)" :key="'t17-' + t.id"
+                class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+            </div>
+            <!-- 18 -->
+            <div class="cell edge-v pole-red"><img src="./components/icons/im5.png">
+              <div v-for="t in teamsList.filter(x => Number(x.position) === 18)" :key="'t18-' + t.id"
+                class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+            </div>
+            <!-- 19 -->
+            <div class="cell edge-v pole-green"><img src="./components/icons/im.png">
+              <div v-for="t in teamsList.filter(x => Number(x.position) === 19)" :key="'t19-' + t.id"
+                class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+            </div>
+            <!-- 20 -->
+            <div class="cell edge-v pole-white">
+              <div v-for="t in teamsList.filter(x => Number(x.position) === 20)" :key="'t20-' + t.id"
+                class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+            </div>
+            <!-- 21 -->
+            <div class="cell edge-v pole-yelow"><img src="./components/icons/im3.png">
+              <div v-for="t in teamsList.filter(x => Number(x.position) === 21)" :key="'t21-' + t.id"
+                class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+            </div>
+            <!-- 22 -->
+            <div class="cell edge-v pole-gray"><img src="./components/icons/im1.png">
+              <div v-for="t in teamsList.filter(x => Number(x.position) === 22)" :key="'t22-' + t.id"
+                class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+            </div>
+            <!-- 23 -->
+            <div class="cell edge-v pole-green"><img src="./components/icons/im.png">
+              <div v-for="t in teamsList.filter(x => Number(x.position) === 23)" :key="'t23-' + t.id"
+                class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+            </div>
           </div>
         </div>
 
         <!-- НИЖНИЙ РЯД (13 клеток) -->
-        <div class="row bottom-row">
-          <div class="cell corner pole-purple"><img src="./components/icons/im4.png" alt=""></div>
-          <div class="cell h-cell pole-red"><img src="./components/icons/im5.png" alt=""></div>
-          <div class="cell h-cell pole-green"><img src="./components/icons/im.png" alt=""></div>
-          <div class="cell h-cell pole-yelow"><img src="./components/icons/im3.png" alt=""></div>
-          <div class="cell h-cell pole-white"></div>
-          <div class="cell h-cell pole-green"><img src="./components/icons/im.png" alt=""></div>
-          <div class="cell h-cell pole-gray"><img src="./components/icons/im1.png" alt=""></div>
-          <div class="cell h-cell pole-green"><img src="./components/icons/im.png" alt=""></div>
-          <div class="cell h-cell pole-white"></div>
-          <div class="cell h-cell pole-yelow"><img src="./components/icons/im3.png" alt=""></div>
-          <div class="cell h-cell pole-green"><img src="./components/icons/im.png" alt=""></div>
-          <div class="cell h-cell pole-white"></div>
-          <!-- Кликабельная синяя клетка -->
-          <div class="cell corner pole-blue" @click="startItogi()"><img src="./components/icons/im2.png" alt=""></div>
+        <div class="bottom-row">
+          <!-- 24 -->
+          <div class="cell corner pole-purple"><img src="./components/icons/im4.png">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 24)" :key="'t24-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 25 -->
+          <div class="cell edge-h pole-red"><img src="./components/icons/im5.png">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 25)" :key="'t25-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 26 -->
+          <div class="cell edge-h pole-green"><img src="./components/icons/im.png">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 26)" :key="'t26-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 27 -->
+          <div class="cell edge-h pole-yelow"><img src="./components/icons/im3.png">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 27)" :key="'t27-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 28 -->
+          <div class="cell edge-h pole-white">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 28)" :key="'t28-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 29 -->
+          <div class="cell edge-h pole-green"><img src="./components/icons/im.png">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 29)" :key="'t29-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 30 -->
+          <div class="cell edge-h pole-gray"><img src="./components/icons/im1.png">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 30)" :key="'t30-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 31 -->
+          <div class="cell edge-h pole-green"><img src="./components/icons/im.png">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 31)" :key="'t31-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 32 -->
+          <div class="cell edge-h pole-white">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 32)" :key="'t32-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 33 -->
+          <div class="cell edge-h pole-yelow"><img src="./components/icons/im3.png">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 33)" :key="'t33-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 34 -->
+          <div class="cell edge-h pole-green"><img src="./components/icons/im.png">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 34)" :key="'t34-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 35 -->
+          <div class="cell edge-h pole-white">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 35)" :key="'t35-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
+          <!-- 36 -->
+          <div class="cell corner pole-blue" @click="startItogi()"><img src="./components/icons/im2.png">
+            <div v-for="t in teamsList.filter(x => Number(x.position) === 36)" :key="'t36-' + t.id"
+              class="player-token-inline" :class="'token-' + getTeamColorName(t.id)"></div>
+          </div>
         </div>
       </div>
 
     </div>
 
-    <!-- Правое меню -->
+    <!-- ПРАВОЕ МЕНЮ -->
     <div class="container-right">
       <div class="pravila">
         <pre>
@@ -242,46 +422,41 @@ async function rollDice() {
       </div>
       <div class="vopros">Бла</div>
 
-      <!-- НОВЫЙ БЛОК: Список игроков -->
+      <!-- Список команд/игроков -->
       <div class="players-panel">
         <h3>Подключились ({{ playersList.length }}):</h3>
-        <ul>
-          <li v-for="player in playersList" :key="player.id">
-            {{ player.name }}
-            <span v-if="player.teamId === 1" class="yelow">(Желтые)</span>
-            <span v-if="player.teamId === 2" class="green">(Зеленые)</span>
-            <span v-if="player.teamId === 3" class="blue">(Синие)</span>
-            <span v-if="player.teamId === 4" class="red">(Красные)</span>
-            <!-- Показываем позицию -->
-            <span style="float: right; font-weight: bold;">Клетка: {{ player.position }}</span>
-          </li>
-        </ul>
+        <div class="players-list">
+          <div v-for="player in playersList" :key="player.id" class="player-row">
+            <span class="player-name">{{ player.name }}</span>
+            <span class="player-team" :class="getTeamColorName(player.teamId)">
+              ({{ player.teamId === 1 ? 'Желтые' : player.teamId === 2 ? 'Зеленые' : player.teamId === 3 ? 'Синие' :
+              'Красные' }})
+            </span>
+          </div>
+        </div>
       </div>
     </div>
   </div>
 
-  <!-- 3. Экран итогов -->
+  <!-- ИТОГИ -->
   <div v-if="hostScreen === 'itogi'" class="itogi">
     <div class="plashkaa">
       <p class="hh">Итоги</p>
     </div>
     <div class="hernia">
-      <div class="p-2">
-        <span id="two">бебе</span>
+      <div class="p-2"><span>2</span>
         <div class="shapka"></div>
         <div class="p-two">
           <p>2</p>
         </div>
       </div>
-      <div class="p-1">
-        <span id="one">бебе</span>
+      <div class="p-1"><span>1</span>
         <div class="shapka"></div>
         <div class="p-one">
           <p>1</p>
         </div>
       </div>
-      <div class="p-3">
-        <span id="three">бебе</span>
+      <div class="p-3"><span>3</span>
         <div class="shapka"></div>
         <div class="p-three">
           <p>3</p>
@@ -290,12 +465,9 @@ async function rollDice() {
     </div>
   </div>
 
-  <!-- ========================================== -->
-  <!-- ЭКРАНЫ ИГРОКА (Телефон)                    -->
-  <!-- ========================================== -->
+  <!-- МОБИЛЬНЫЕ ЭКРАНЫ -->
   <div class="phone-wrap" v-if="hostScreen !== 'bebe'">
-
-    <!-- 1. Добро пожаловать -->
+    <!-- 1 -->
     <div v-if="gameState === 'welcome'" class="phone-screen screen-welcome">
       <div class="phone-top">
         <div class="phone-header">Добро пожаловать!</div>
@@ -303,12 +475,9 @@ async function rollDice() {
       <div class="phone-body center">
         <p class="welcome-text">Ожидаем, когда ведущий начнет игру</p>
       </div>
-      <div class="phone-hint">
-        <b>Подсказка:</b> Придумайте, с кем хотите быть в команде!
-      </div>
+      <div class="phone-hint"><b>Подсказка:</b> Придумайте, с кем хотите быть в команде!</div>
     </div>
-
-    <!-- 2. Время играть -->
+    <!-- 2 -->
     <div v-if="gameState === 'settings'" class="phone-screen screen-settings">
       <div class="phone-top">
         <div class="phone-header small">Время играть!<br>Но перед началом...</div>
@@ -316,19 +485,16 @@ async function rollDice() {
       <div class="phone-body">
         <p class="label">Как Вас называть?</p>
         <input v-model="playerName" type="text" class="phone-input" placeholder="Введите имя..." />
-
         <p class="label">Выберите команду:</p>
         <div class="team-list">
           <button v-for="team in teams" :key="team.id" class="team-btn"
-            :class="[team.class, { active: selectedTeam === team.id }]" @click="selectedTeam = team.id">
-            {{ team.title }}
-          </button>
+            :class="[team.class, { active: selectedTeam === team.id }]" @click="selectedTeam = team.id">{{ team.title
+            }}</button>
         </div>
         <button class="roll-btn" @click="startGameMobile()">Далее</button>
       </div>
     </div>
-
-    <!-- 3. Ваш бросок -->
+    <!-- 3 -->
     <div v-if="gameState === 'roll'" class="phone-screen screen-roll">
       <div class="phone-top">
         <div class="phone-header small">Ваш бросок!</div>
@@ -339,8 +505,7 @@ async function rollDice() {
       </div>
       <button class="phone-action sticky-bottom" @click="rollDice()">Бросить</button>
     </div>
-
-    <!-- 4. Ожидание хода -->
+    <!-- 4 -->
     <div v-if="gameState === 'wait'" class="phone-screen screen-wait">
       <div class="phone-top">
         <div class="phone-header small">Ожидание хода...</div>
@@ -350,40 +515,28 @@ async function rollDice() {
         <p class="big-text">Ждем...</p>
       </div>
     </div>
-
-    <!-- 5. Результаты -->
+    <!-- 5 -->
     <div v-if="gameState === 'results'" class="phone-screen screen-results">
       <div class="phone-top">
         <div class="phone-header small">Результаты</div>
       </div>
-
       <div class="phone-body center result-body">
         <p class="win-title">Команда победителей!</p>
-
         <div class="crown">👑</div>
-
-        <!-- Блок с результатом броска -->
         <div class="result-box">
           <p class="your-team">Вы выбросили:</p>
           <div class="roll-number">{{ lastRoll }}</div>
           <p class="move-text">Фишка двигается на {{ lastRoll }} клеток!</p>
         </div>
-
         <p class="wait-text">Ожидайте следующего хода...</p>
       </div>
-
-      <div class="phone-hint">
-        <b>Следите за полем!</b><br>Ведущий уже видит ваш бросок.
-      </div>
+      <div class="phone-hint"><b>Следите за полем!</b><br>Ведущий уже видит ваш бросок.</div>
     </div>
-
   </div>
 </template>
 
 <style>
-/* =========================================
-   БАЗОВЫЕ СТИЛИ
-   ========================================= */
+/* БАЗОВЫЕ */
 * {
   box-sizing: border-box;
 }
@@ -395,9 +548,7 @@ body {
   background-color: #5B5578;
 }
 
-/* =========================================
-   ЭКРАН ВЕДУЩЕГО (ПК)
-   ========================================= */
+/* ЭКРАН ВЕДУЩЕГО */
 .vhod {
   background-image: url(./components/icons/fon.png);
   background-size: cover;
@@ -407,34 +558,6 @@ body {
   flex-direction: column;
   align-items: center;
   padding-top: 50px;
-}
-
-.players-panel {
-  width: 100%;
-  /* Теперь блок с игроками тоже на всю ширину */
-  height: 180px;
-  background-color: #F5E8B4;
-  border-radius: 30px;
-  padding: 15px 20px;
-  overflow-y: auto;
-  color: #3A1D29;
-}
-
-.players-panel h3 {
-  margin: 0 0 10px 0;
-  font-size: 22px;
-}
-
-.players-panel ul {
-  list-style: none;
-  padding: 0;
-  margin: 0;
-  font-size: 18px;
-}
-
-.players-panel li {
-  margin-bottom: 5px;
-  font-weight: bold;
 }
 
 .plashka {
@@ -486,9 +609,7 @@ body {
   transform: scale(1.05);
 }
 
-/* =========================================
-   ИГРОВОЕ ПОЛЕ (Точно как на макете)
-   ========================================= */
+/* ИГРОВОЕ ПОЛЕ */
 .bebe {
   background-color: #A9C35E;
   width: 100vw;
@@ -497,6 +618,7 @@ body {
   justify-content: center;
   align-items: center;
   gap: 40px;
+  overflow: hidden;
 }
 
 .container-left {
@@ -505,43 +627,40 @@ body {
   justify-content: center;
 }
 
-/* Сетка поля */
 .pole {
   width: 840px;
   height: 840px;
   background-color: #3A1D29;
-  /* Темный фон, создаст сетку между клетками */
   border: 15px solid #3A1D29;
   box-shadow: 20px 4px 10px rgba(0, 0, 0, 0.3);
   display: flex;
   flex-direction: column;
   gap: 2px;
-  /* Толщина линий сетки */
   padding: 2px;
   box-sizing: content-box;
+  position: relative;
 }
 
-/* Ряды и колонки */
-.row {
+/* Сетка */
+.top-row,
+.bottom-row {
   display: flex;
-  justify-content: space-between;
   gap: 2px;
   height: 150px;
 }
 
 .middle-section {
   display: flex;
-  justify-content: space-between;
-  flex: 1;
   gap: 2px;
+  flex: 1;
 }
 
-.col {
+.left-col,
+.right-col {
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  width: 150px;
   gap: 2px;
+  width: 150px;
 }
 
 .center-area {
@@ -552,12 +671,12 @@ body {
   position: relative;
 }
 
-/* Базовые стили клеток */
+/* Клетки */
 .cell {
   display: flex;
   align-items: center;
   justify-content: center;
-  background-color: #F5E8B4;
+  position: relative;
 }
 
 .corner {
@@ -565,24 +684,22 @@ body {
   height: 150px;
 }
 
-.h-cell {
+.edge-h {
   flex: 1;
   height: 150px;
 }
 
-.v-cell {
+.edge-v {
   width: 150px;
   flex: 1;
 }
 
-/* Иконки в клетках */
 .cell img {
   max-width: 60%;
   max-height: 60%;
   object-fit: contain;
 }
 
-/* Цвета клеток */
 .pole-purple {
   background-color: #946365;
 }
@@ -616,23 +733,13 @@ body {
 }
 
 /* Колесо */
-.koleso {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  width: 100%;
-  height: 100%;
-}
-
-.koleso img {
-  width: 500px;
-  /* Идеальный размер для центра */
-  max-width: 90%;
+.wheel-img {
+  width: 480px;
   animation: spin 4s linear infinite;
   animation-play-state: paused;
 }
 
-.koleso img:hover {
+.wheel-img:hover {
   animation-play-state: running;
 }
 
@@ -646,28 +753,57 @@ body {
   }
 }
 
-/* Правое меню */
+/* Фишки внутри клеток */
+.player-token-inline {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 3px solid #3A1D29;
+  box-shadow: 0 2px 5px rgba(0,0,0,0.5);
+  /* Убираем абсолютное позиционирование, ставим просто в поток флексбокса */
+  position: relative; 
+  z-index: 10;
+  animation: popIn 0.3s ease;
+}
+
+@keyframes popIn {
+  from { transform: scale(0); }
+  to { transform: scale(1); }
+}
+
+.token-yellow {
+  background-color: #FFC800;
+}
+
+.token-green {
+  background-color: #A9C35E;
+}
+
+.token-blue {
+  background-color: #7BB39B;
+}
+
+.token-red {
+  background-color: #C23D51;
+}
+
+/* ПРАВОЕ МЕНЮ */
 .container-right {
   display: flex;
   flex-direction: column;
   justify-content: center;
   gap: 20px;
-  /* Уменьшили отступ между блоками */
   width: 640px;
-  /* Задали общую ширину для всего правого меню */
 }
 
 .pravila {
   width: 100%;
-  /* Теперь блок занимает всю ширину контейнера */
   height: 220px;
-  /* Чуть уменьшили высоту, чтобы влезло */
   background-color: #3A1D29;
   border-radius: 50px;
   color: white;
   font-size: 30px;
   padding: 20px;
-  text-align: left;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -679,15 +815,77 @@ body {
 }
 
 .vopros {
-  width: 640px;
-  height: 400px;
+  width: 100%;
+  height: 350px;
   background-color: #3A1D29;
   border-radius: 50px;
 }
 
-/* =========================================
-   ЭКРАН ИТОГОВ
-   ========================================= */
+/* Список игроков */
+.players-panel {
+  width: 100%;
+  height: 150px;
+  background-color: #F5E8B4;
+  border-radius: 30px;
+  padding: 15px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.players-panel h3 {
+  margin: 0 0 10px 0;
+  font-size: 20px;
+  color: #3A1D29;
+}
+
+.players-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.player-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  background: rgba(255, 255, 255, 0.4);
+  padding: 5px 10px;
+  border-radius: 8px;
+  font-size: 14px;
+}
+
+.player-name {
+  font-weight: bold;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.player-team {
+  margin-right: 15px;
+  font-weight: bold;
+}
+
+/* Цвета текста */
+.yelow {
+  color: #FFC800;
+}
+
+.green {
+  color: #A9C35E;
+}
+
+.blue {
+  color: #7BB39B;
+}
+
+.red {
+  color: #C23D51;
+}
+
+/* ИТОГИ */
 .itogi {
   width: 100vw;
   height: 100vh;
@@ -777,9 +975,7 @@ body {
   justify-content: center;
 }
 
-/* =========================================
-   МОБИЛЬНЫЕ ЭКРАНЫ (Телефон)
-   ========================================= */
+/* МОБИЛЬНЫЕ ЭКРАНЫ */
 .phone-wrap {
   min-height: 100vh;
   background: #5B5578;
@@ -940,16 +1136,7 @@ body {
   font-weight: 900;
 }
 
-/* Экран результатов игрока */
-.screen-results .phone-body {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 15px;
-  /* Добавляем равные отступы между элементами */
-}
-
+/* Экран результатов */
 .result-body {
   gap: 20px;
   padding-top: 40px;
@@ -967,7 +1154,6 @@ body {
   margin: -10px 0;
 }
 
-/* Блок с результатом */
 .result-box {
   background: rgba(255, 255, 255, 0.4);
   border-radius: 25px;
@@ -1009,19 +1195,7 @@ body {
   font-style: italic;
 }
 
-.your-team-box {
-  background: #FFC800;
-  color: #3A1D29;
-  padding: 10px 40px;
-  border-radius: 14px;
-  font-weight: 900;
-}
-
-/* =========================================
-   АДАПТИВНОСТЬ (МЕДИА-ЗАПРОСЫ)
-   ========================================= */
-
-/* На телефонах и планшетах показываем только мобильную версию */
+/* АДАПТИВНОСТЬ */
 @media (max-width: 1200px) {
 
   .vhod,
@@ -1047,7 +1221,6 @@ body {
   }
 }
 
-/* На больших экранах скрываем мобильную версию */
 @media (min-width: 1201px) {
   .phone-wrap {
     display: none !important;
