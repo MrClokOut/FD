@@ -11,7 +11,13 @@ const isSoundEnabled = ref(true);
 const lastAnswer = ref(null);
 const isAnswerLocked = ref(false);
 const ANSWER_REVEAL_MS = 3000;
+const isRollingLocked = ref(false);
 
+// Таймер ответа
+const answerTimeLeft = ref(30); // сколько секунд осталось
+const QUESTION_TIME_LIMIT = 30; // лимит времени на вопрос (сек)
+let answerTimerInterval = null;
+let answerTimerTimeout = null;
 function getAudioContext() {
   if (!audioCtx) {
     const AudioContextClass = window.AudioContext || window.webkitAudioContext;
@@ -90,6 +96,55 @@ function playSound(type) {
       playTone(1046.5, 0.5, 'square', 0.15, 0.54);
       break;
   }
+}
+
+// Остановить таймер ответа
+function stopAnswerTimer() {
+  if (answerTimerInterval) {
+    clearInterval(answerTimerInterval);
+    answerTimerInterval = null;
+  }
+  if (answerTimerTimeout) {
+    clearTimeout(answerTimerTimeout);
+    answerTimerTimeout = null;
+  }
+}
+
+// Запустить таймер ответа (вызывает тот, у кого ход)
+function startAnswerTimer() {
+  stopAnswerTimer();
+  answerTimeLeft.value = QUESTION_TIME_LIMIT;
+
+  answerTimerInterval = setInterval(() => {
+    if (answerTimeLeft.value > 0) answerTimeLeft.value -= 1;
+  }, 1000);
+
+  answerTimerTimeout = setTimeout(async () => {
+    stopAnswerTimer();
+
+    // Если уже ответили — ничего не делаем
+    if (lastAnswer.value) return;
+    if (!currentQuestion.value) return;
+
+    const info = {
+      question: currentQuestion.value.q,
+      options: currentQuestion.value.options,
+      correctIndex: currentQuestion.value.correct,
+      selectedIndex: -1,
+      isCorrect: false,
+      teamId: Number(selectedTeam.value),
+      points: 0,
+      timedOut: true
+    };
+
+    try {
+      await setDoc(gameDocRef, { lastAnswer: info }, { merge: true });
+      playSound('wrong');
+      await passTurn();
+    } catch (e) {
+      console.error('Ошибка при таймауте:', e);
+    }
+  }, QUESTION_TIME_LIMIT * 1000);
 }
 
 // ==========================================
@@ -460,14 +515,28 @@ watch(activeTeamIds, (idsStr) => {
 });
 
 // При появлении нового вопроса снимаем блокировку ответа
-watch(() => currentQuestion.value?.id, () => {
+watch(() => currentQuestion.value?.id, (newId) => {
   isAnswerLocked.value = false;
+  if (newId) {
+    lastAnswer.value = null;
+    // Таймер запускает только тот, у кого ход (чтобы не дублировать)
+    if (Number(selectedTeam.value) === Number(currentTurn.value)) {
+      startAnswerTimer();
+    } else {
+      // Остальные просто видят счётчик, синхронизированный с ПК
+      answerTimeLeft.value = QUESTION_TIME_LIMIT;
+    }
+  } else {
+    stopAnswerTimer();
+  }
 });
 
 // ==========================================
 // 3. ЛОГИКА
 // ==========================================
 async function startHostGame() {
+  stopAnswerTimer();
+answerTimeLeft.value = QUESTION_TIME_LIMIT;
   try {
     playSound('click');
     getAudioContext(); // «будим» AudioContext по клику
@@ -584,6 +653,7 @@ async function startGameMobile() {
 
 async function rollDice() {
   if (Number(selectedTeam.value) !== Number(currentTurn.value)) return;
+  if (isRollingLocked.value) return;
 
   const gameDoc = await getDoc(gameDocRef);
   if (gameDoc.exists() && gameDoc.data().status === 'finished') {
@@ -591,9 +661,8 @@ async function rollDice() {
     gameState.value = 'gameover';
     return;
   }
-  await setDoc(gameDocRef, { lastAnswer: null }, { merge: true });
-  lastAnswer.value = null;
-  isAnswerLocked.value = false;
+
+  isRollingLocked.value = true;
   playSound('dice');
   isRolling.value = true;
   gameState.value = 'wait';
@@ -607,7 +676,6 @@ async function rollDice() {
     const finalResult = Math.floor(Math.random() * 6) + 1;
     lastRoll.value = finalResult;
     isRolling.value = false;
-    playSound('move');
 
     try {
       await addDoc(collection(db, 'moves'), { playerName: playerName.value, teamId: selectedTeam.value, roll: finalResult, timestamp: new Date() });
@@ -658,6 +726,8 @@ async function rollDice() {
     } catch (error) {
       console.error("Ошибка при броске: ", error);
       gameState.value = 'roll';
+    } finally {
+      isRollingLocked.value = false;
     }
   }, 1500);
 }
@@ -665,9 +735,11 @@ async function rollDice() {
 async function answerQuestion(selectedIndex) {
   if (gameState.value === 'gameover') return;
   if (!currentQuestion.value) return;
-  if (isAnswerLocked.value || lastAnswer.value) return;
+  if (isRollingLocked.value) return;
 
-  isAnswerLocked.value = true;
+  stopAnswerTimer();
+
+  isRollingLocked.value = true;
 
   const isCorrect = selectedIndex === currentQuestion.value.correct;
   playSound(isCorrect ? 'correct' : 'wrong');
@@ -680,7 +752,6 @@ async function answerQuestion(selectedIndex) {
     pointsToAdd = 0;
   }
 
-  // Сохраняем информацию об ответе для отображения
   const answerInfo = {
     question: currentQuestion.value.q,
     options: currentQuestion.value.options,
@@ -691,42 +762,18 @@ async function answerQuestion(selectedIndex) {
     points: pointsToAdd
   };
 
-  // Сразу показываем выбранный ответ, не дожидаясь снимка Firestore
-  lastAnswer.value = answerInfo;
-
   try {
     await setDoc(gameDocRef, { lastAnswer: answerInfo }, { merge: true });
-
-    // false — не завершаем игру до показа правильного ответа
-    const reachedWin = await updateScore(pointsToAdd, false);
-
+    await updateScore(pointsToAdd);
     const gameDoc = await getDoc(gameDocRef);
     if (gameDoc.exists() && gameDoc.data().status === 'finished') {
-      hostScreen.value = 'itogi';
-      showEvent.value = false;
-      activeEvent.value = null;
-      gameState.value = 'gameover';
-      return;
+      hostScreen.value = 'itogi'; showEvent.value = false; activeEvent.value = null; gameState.value = 'gameover'; return;
     }
-
-    // Пауза, чтобы все увидели правильный ответ
-    await new Promise(resolve => setTimeout(resolve, ANSWER_REVEAL_MS));
-
-    if (reachedWin) {
-      await setDoc(gameDocRef, { status: 'finished' }, { merge: true });
-      hostScreen.value = 'itogi';
-      showEvent.value = false;
-      activeEvent.value = null;
-      gameState.value = 'gameover';
-      return;
-    }
-
     await passTurn();
   } catch (error) {
     console.error("Ошибка в answerQuestion: ", error);
-    isAnswerLocked.value = false;
-    const snap = await getDoc(gameDocRef).catch(() => null);
-    lastAnswer.value = snap?.exists() ? (snap.data().lastAnswer ?? null) : null;
+  } finally {
+    isRollingLocked.value = false;
   }
 }
 
@@ -768,8 +815,10 @@ async function swapScoresWithLeader() {
 }
 
 async function spinWheelResult() {
-  await setDoc(gameDocRef, { lastAnswer: null }, { merge: true });
   if (!currentWheelOutcome.value) return;
+  if (isRollingLocked.value) return;
+
+  isRollingLocked.value = true;
   playSound('wheel');
 
   try {
@@ -789,6 +838,8 @@ async function spinWheelResult() {
     await passTurn();
   } catch (error) {
     console.error("Ошибка в spinWheelResult: ", error);
+  } finally {
+    isRollingLocked.value = false;
   }
 }
 
@@ -811,6 +862,7 @@ async function updateScore(points, finishImmediately = true) {
 }
 
 async function passTurn() {
+  stopAnswerTimer(); 
   showEvent.value = false;
   activeEvent.value = null;
   currentQuestion.value = null;
@@ -851,9 +903,15 @@ async function passTurn() {
 }
 
 async function resolveEvent() {
-  await setDoc(gameDocRef, { lastAnswer: null }, { merge: true });
-  if (activeEvent.value === 'skip') playSound('skip');
-  await passTurn();
+  if (isRollingLocked.value) return;
+  isRollingLocked.value = true;
+
+  try {
+    if (activeEvent.value === 'skip') playSound('skip');
+    await passTurn();
+  } finally {
+    isRollingLocked.value = false;
+  }
 }
 
 // Вспомогательные функции
@@ -1368,9 +1426,9 @@ function getEventTitle(type) {
         <p class="big-text" style="margin-bottom: 30px;">НАЖМИ НА КНОПКУ!</p>
 
         <!-- КНОПКА ТЕПЕРЬ ЗДЕСЬ, БЛИЖЕ К КУБИКУ -->
-        <button class="phone-action" :class="{ 'pulse-btn': selectedTeam === currentTurn && !isRolling }"
-          @click="rollDice()" :disabled="isRolling || selectedTeam !== currentTurn" style="width: 90%;">
-          {{ isRolling ? 'Бросаем...' : (selectedTeam === currentTurn ? 'БРОСИТЬ КУБИК' : 'ЖДЕМ СОПЕРНИКОВ...') }}
+                <button class="phone-action" :class="{ 'pulse-btn': selectedTeam === currentTurn && !isRolling && !isRollingLocked }"
+          @click="rollDice()" :disabled="isRolling || isRollingLocked || selectedTeam !== currentTurn" style="width: 90%;">
+          {{ isRolling || isRollingLocked ? 'Бросаем...' : (selectedTeam === currentTurn ? 'БРОСИТЬ КУБИК' : 'ЖДЕМ СОПЕРНИКОВ...') }}
         </button>
       </div>
     </div>
