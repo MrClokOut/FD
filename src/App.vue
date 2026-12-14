@@ -4,6 +4,92 @@ import { db } from './firebase';
 import { doc, onSnapshot, setDoc, addDoc, collection, updateDoc, increment, getDocs, writeBatch, getDoc } from 'firebase/firestore';
 
 // ==========================================
+// 0. ЗВУКОВОЙ ДВИЖОК (Web Audio API)
+// ==========================================
+let audioCtx = null;
+const isSoundEnabled = ref(true);
+const lastAnswer = ref(null);
+function getAudioContext() {
+  if (!audioCtx) {
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (AudioContextClass) audioCtx = new AudioContextClass();
+  }
+  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+  return audioCtx;
+}
+
+function playTone(freq, duration, type = 'sine', volume = 0.15, delay = 0) {
+  if (!isSoundEnabled.value) return;
+  const ctx = getAudioContext();
+  if (!ctx) return;
+
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, ctx.currentTime + delay);
+
+  gain.gain.setValueAtTime(volume, ctx.currentTime + delay);
+  gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + delay + duration);
+
+  osc.connect(gain);
+  gain.connect(ctx.destination);
+  osc.start(ctx.currentTime + delay);
+  osc.stop(ctx.currentTime + delay + duration);
+}
+
+function playSound(type) {
+  if (!isSoundEnabled.value) return;
+
+  switch (type) {
+    case 'click':
+      playTone(600, 0.08, 'triangle', 0.1);
+      break;
+    case 'dice':
+      for (let i = 0; i < 5; i++) {
+        playTone(200 + Math.random() * 400, 0.05, 'square', 0.05, i * 0.15);
+      }
+      break;
+    case 'move':
+      playTone(440, 0.1, 'sine', 0.15);
+      playTone(660, 0.15, 'sine', 0.15, 0.08);
+      break;
+    case 'correct':
+      playTone(523.25, 0.15, 'sine', 0.15, 0);
+      playTone(659.25, 0.15, 'sine', 0.15, 0.12);
+      playTone(783.99, 0.3, 'sine', 0.18, 0.24);
+      break;
+    case 'wrong':
+      playTone(300, 0.2, 'sawtooth', 0.12, 0);
+      playTone(220, 0.35, 'sawtooth', 0.12, 0.18);
+      break;
+    case 'wheel':
+      for (let i = 0; i < 8; i++) {
+        playTone(800 - i * 50, 0.08, 'triangle', 0.08, i * 0.09);
+      }
+      break;
+    case 'skip':
+      playTone(400, 0.2, 'sawtooth', 0.12, 0);
+      playTone(300, 0.2, 'sawtooth', 0.12, 0.18);
+      playTone(200, 0.35, 'sawtooth', 0.12, 0.36);
+      break;
+    case 'turn':
+      playTone(880, 0.12, 'sine', 0.12);
+      playTone(660, 0.18, 'sine', 0.12, 0.1);
+      break;
+    case 'question':
+      playTone(700, 0.12, 'triangle', 0.12);
+      playTone(900, 0.2, 'triangle', 0.12, 0.12);
+      break;
+    case 'win':
+      playTone(523.25, 0.2, 'square', 0.12, 0);
+      playTone(659.25, 0.2, 'square', 0.12, 0.18);
+      playTone(783.99, 0.2, 'square', 0.12, 0.36);
+      playTone(1046.5, 0.5, 'square', 0.15, 0.54);
+      break;
+  }
+}
+
+// ==========================================
 // 1. СОСТОЯНИЕ ИГРЫ
 // ==========================================
 const hostScreen = ref('vhod');
@@ -25,16 +111,29 @@ const lastRoll = ref(0);
 const playerDocId = ref(null);
 const isRolling = ref(false);
 const currentTurn = ref(1);
-const lastAction = ref(''); // Лог последнего действия
+const lastAction = ref('');
 
-// Переменные для событий
 const activeEvent = ref(null);
 const showEvent = ref(false);
 const currentQuestion = ref(null);
 const currentWheelOutcome = ref(null);
-const usedQuestionIds = ref([]); // Синхронизируется с базой
+const usedQuestionIds = ref([]);
 
-// Вычисляемые переменные для итогов
+// Карта команд по клеткам (вместо 48 фильтров в шаблоне)
+const teamsByPosition = computed(() => {
+  const map = {};
+  for (const t of teamsList.value) {
+    const pos = (((Number(t.position) || 0) % 48) + 48) % 48;
+    if (!map[pos]) map[pos] = [];
+    map[pos].push(t);
+  }
+  return map;
+});
+
+function teamsAt(pos) {
+  return teamsByPosition.value[pos] || [];
+}
+
 const sortedTeams = computed(() => {
   return [...teamsList.value].sort((a, b) => (Number(b.score) || 0) - (Number(a.score) || 0));
 });
@@ -45,7 +144,7 @@ function getTeamNameById(id) {
   return team ? team.title : '';
 }
 
-// Умная функция поиска следующего хода (с учетом пропуска)
+// Умный поиск следующего хода (с учётом пропуска)
 function getNextTurn(skipId = null) {
   const activeIds = [...new Set(playersList.value.map(p => Number(p.teamId)))].sort();
   if (activeIds.length === 0) return { nextTurn: 1, skipped: false };
@@ -57,7 +156,6 @@ function getNextTurn(skipId = null) {
   let nextId = activeIds[nextIdx];
 
   let skipped = false;
-  // Если следующий игрок должен пропустить ход, прыгаем через него
   if (skipId && nextId === Number(skipId) && activeIds.length > 1) {
     nextIdx = (nextIdx + 1) % activeIds.length;
     nextId = activeIds[nextIdx];
@@ -68,7 +166,7 @@ function getNextTurn(skipId = null) {
 }
 
 // ==========================================
-// БАЗА ВОПРОСОВ (Вставь свой полный массив!)
+// БАЗА ВОПРОСОВ
 // ==========================================
 const questionBank = {
   easy: [
@@ -157,50 +255,10 @@ let unsubscribeGame = null;
 let unsubscribePlayers = null;
 let unsubscribeTeams = null;
 
-// Логика обмена очками с лидером
-async function swapScoresWithLeader() {
-  // 1. Находим лидера (первый в отсортированном списке)
-  const leader = sortedTeams.value[0];
-  if (!leader) return;
-
-  const currentTeamId = Number(selectedTeam.value);
-  const leaderId = Number(leader.id);
-
-  // Если текущая команда уже лидер, обмен не имеет смысла
-  if (currentTeamId === leaderId) {
-    await setDoc(gameDocRef, { lastAction: `🔄 Обмен не удался: команда уже лидер!` }, { merge: true });
-    return;
-  }
-
-  // 2. Получаем ссылки на документы в Firebase
-  const currentTeamRef = doc(db, 'teams', currentTeamId.toString());
-  const leaderTeamRef = doc(db, 'teams', leaderId.toString());
-
-  const currentTeamSnap = await getDoc(currentTeamRef);
-  const leaderTeamSnap = await getDoc(leaderTeamRef);
-
-  if (!currentTeamSnap.exists() || !leaderTeamSnap.exists()) return;
-
-  // 3. Забираем текущие очки
-  const currentScore = Number(currentTeamSnap.data().score || 0);
-  const leaderScore = Number(leaderTeamSnap.data().score || 0);
-
-  // 4. Меняем очки местами
-  await updateDoc(currentTeamRef, { score: leaderScore });
-  await updateDoc(leaderTeamRef, { score: currentScore });
-
-  // 5. Логируем действие для ПК
-  const currentName = getTeamNameById(currentTeamId);
-  const leaderName = getTeamNameById(leaderId);
-  await setDoc(gameDocRef, {
-    lastAction: `🔄 ${currentName} обменялась очками с лидером (${leaderName})! Теперь у ${currentName}: ${leaderScore}, у ${leaderName}: ${currentScore}`
-  }, { merge: true });
-
-  // Проверка на победу (вдруг у лидера было 500+ очков)
-  if (leaderScore >= 500 || currentScore >= 500) {
-    await setDoc(gameDocRef, { status: 'finished' }, { merge: true });
-  }
-}
+// Переменные для дедупликации звуков на ПК/телефонах
+let prevStatus = null;
+let prevActiveEvent = null;
+let prevTurn = null;
 
 async function ensureTeamsExist() {
   const defaultTeams = [
@@ -213,9 +271,7 @@ async function ensureTeamsExist() {
   for (const team of defaultTeams) {
     const teamRef = doc(db, 'teams', team.id);
     const teamSnap = await getDoc(teamRef);
-    if (!teamSnap.exists()) {
-      await setDoc(teamRef, team);
-    }
+    if (!teamSnap.exists()) await setDoc(teamRef, team);
   }
 }
 
@@ -223,56 +279,74 @@ onMounted(async () => {
   await ensureTeamsExist();
 
   unsubscribeGame = onSnapshot(gameDocRef, (doc) => {
-    if (doc.exists()) {
-      const data = doc.data();
+    if (!doc.exists()) return;
+    const data = doc.data();
 
-      if (data.status === 'finished') {
-        hostScreen.value = 'itogi';
-        showEvent.value = false;
-        activeEvent.value = null;
-        gameState.value = 'gameover';
-        return;
+    // --- ЗВУКИ (дедупликация по предыдущим значениям) ---
+    if (data.status === 'finished' && prevStatus !== 'finished') {
+      // Победу слышат все устройства
+      playSound('win');
+    }
+    if (hostScreen.value === 'bebe') {
+      if (data.activeEvent && data.activeEvent !== prevActiveEvent) {
+        if (data.activeEvent === 'wheel') playSound('wheel');
+        else if (data.activeEvent === 'skip') playSound('skip');
+        else playSound('question');
       }
+      if (data.status === 'playing' && Number(data.currentTurn) !== prevTurn && prevTurn !== null) {
+        playSound('turn');
+      }
+    }
+    prevStatus = data.status || null;
+    prevActiveEvent = data.activeEvent || null;
+    prevTurn = Number(data.currentTurn) || null;
 
-      if (data.activeEvent) {
-        activeEvent.value = data.activeEvent;
-        showEvent.value = true;
-        if (data.currentQuestion) {
-          currentQuestion.value = data.currentQuestion;
+    // --- ЛОГИКА ЭКРАНОВ ---
+    if (data.status === 'finished') {
+      hostScreen.value = 'itogi';
+      showEvent.value = false;
+      activeEvent.value = null;
+      gameState.value = 'gameover';
+      return;
+    }
+
+    if (data.activeEvent) {
+      activeEvent.value = data.activeEvent;
+      showEvent.value = true;
+      if (data.currentQuestion) currentQuestion.value = data.currentQuestion;
+    } else {
+      activeEvent.value = null;
+      showEvent.value = false;
+      currentQuestion.value = null;
+    }
+
+    if (data.usedQuestionIds) usedQuestionIds.value = data.usedQuestionIds;
+    if (data.lastAction) lastAction.value = data.lastAction;
+    if (data.lastAnswer !== undefined) lastAnswer.value = data.lastAnswer;
+
+    if (data.status === 'waiting') {
+      currentTurn.value = 1;
+      if (playerDocId.value) {
+        gameState.value = 'welcome';
+      } else if (hostScreen.value !== 'bebe') {
+        gameState.value = 'settings';
+      }
+      return;
+    }
+
+    if (data.status === 'playing') {
+      const serverTurn = Number(data.currentTurn);
+      currentTurn.value = serverTurn;
+
+      if (!playerDocId.value) return;
+
+      if (serverTurn === Number(selectedTeam.value)) {
+        if (gameState.value === 'wait' || gameState.value === 'welcome') {
+          if (!data.activeEvent) gameState.value = 'roll';
         }
       } else {
-        activeEvent.value = null;
-        showEvent.value = false;
-        currentQuestion.value = null;
-      }
-
-      if (data.usedQuestionIds) usedQuestionIds.value = data.usedQuestionIds;
-      if (data.lastAction) lastAction.value = data.lastAction;
-
-      if (data.status === 'waiting') {
-        currentTurn.value = 1;
-        if (playerDocId.value) {
-          gameState.value = 'welcome';
-        } else if (hostScreen.value !== 'bebe') {
-          gameState.value = 'settings';
-        }
-        return;
-      }
-
-      if (data.status === 'playing') {
-        const serverTurn = Number(data.currentTurn);
-        currentTurn.value = serverTurn;
-
-        if (!playerDocId.value) return;
-
-        if (serverTurn === Number(selectedTeam.value)) {
-          if (gameState.value === 'wait' || gameState.value === 'welcome') {
-            if (!data.activeEvent) gameState.value = 'roll';
-          }
-        } else {
-          if (gameState.value !== 'results' && !data.activeEvent && gameState.value !== 'gameover') {
-            gameState.value = 'wait';
-          }
+        if (gameState.value !== 'results' && !data.activeEvent && gameState.value !== 'gameover') {
+          gameState.value = 'wait';
         }
       }
     }
@@ -302,22 +376,27 @@ onUnmounted(() => {
   if (unsubscribeTeams) unsubscribeTeams();
 });
 
-// Сторожевой таймер
-watch(playersList, (newList) => {
-  if (hostScreen.value === 'bebe') {
-    const activeIds = [...new Set(newList.map(p => Number(p.teamId)))].sort();
-    if (activeIds.length > 0 && !activeIds.includes(Number(currentTurn.value))) {
-      const nextTurn = activeIds[0];
-      setDoc(gameDocRef, { currentTurn: nextTurn }, { merge: true });
-    }
+// Лёгкий сторожевой таймер: следим только за строкой активных ID, без deep: true
+const activeTeamIds = computed(() =>
+  [...new Set(playersList.value.map(p => Number(p.teamId)))].sort().join(',')
+);
+
+watch(activeTeamIds, (idsStr) => {
+  if (hostScreen.value !== 'bebe') return;
+  const activeIds = idsStr ? idsStr.split(',').map(Number) : [];
+  if (activeIds.length > 0 && !activeIds.includes(Number(currentTurn.value))) {
+    setDoc(gameDocRef, { currentTurn: activeIds[0] }, { merge: true });
   }
-}, { deep: true });
+});
 
 // ==========================================
 // 3. ЛОГИКА
 // ==========================================
 async function startHostGame() {
   try {
+    playSound('click');
+    getAudioContext(); // «будим» AudioContext по клику
+
     await ensureTeamsExist();
     const playersRef = collection(db, 'players');
     const snapshot = await getDocs(playersRef);
@@ -335,6 +414,11 @@ async function startHostGame() {
     hostScreen.value = 'bebe';
     currentTurn.value = firstTurn;
 
+    // Сбрасываем дедупликацию, чтобы звуки начались «с чистого листа»
+    prevStatus = null;
+    prevActiveEvent = null;
+    prevTurn = firstTurn;
+
     await setDoc(gameDocRef, { status: 'playing', currentTurn: firstTurn, usedQuestionIds: [], skipTurnFor: null, lastAction: 'Игра началась!' }, { merge: true });
   } catch (error) {
     console.error("Ошибка при старте игры: ", error);
@@ -343,6 +427,7 @@ async function startHostGame() {
 
 async function resetGame() {
   try {
+    playSound('click');
     await clearCollection('players');
     await clearCollection('moves');
     const defaultTeams = [
@@ -364,6 +449,10 @@ async function resetGame() {
     currentQuestion.value = null;
     currentWheelOutcome.value = null;
     playerDocId.value = null;
+
+    prevStatus = null;
+    prevActiveEvent = null;
+    prevTurn = null;
   } catch (error) {
     console.error("Ошибка при сбросе игры: ", error);
   }
@@ -379,6 +468,7 @@ async function clearCollection(collectionName) {
 function startItogi() { hostScreen.value = 'itogi'; }
 
 async function startGameMobile() {
+  playSound('click');
   if (!playerName.value.trim()) { alert('Введите имя'); return; }
   if (!selectedTeam.value) { alert('Выберите команду'); return; }
 
@@ -405,19 +495,21 @@ async function rollDice() {
     gameState.value = 'gameover';
     return;
   }
-
+  await setDoc(gameDocRef, { lastAnswer: null }, { merge: true });
+  playSound('dice');
   isRolling.value = true;
   gameState.value = 'wait';
 
   const rollInterval = setInterval(() => {
     lastRoll.value = Math.floor(Math.random() * 6) + 1;
-  }, 100);
+  }, 130);
 
   setTimeout(async () => {
     clearInterval(rollInterval);
     const finalResult = Math.floor(Math.random() * 6) + 1;
     lastRoll.value = finalResult;
     isRolling.value = false;
+    playSound('move');
 
     try {
       await addDoc(collection(db, 'moves'), { playerName: playerName.value, teamId: selectedTeam.value, roll: finalResult, timestamp: new Date() });
@@ -442,14 +534,15 @@ async function rollDice() {
         } else if (event === 'skip') {
           currentQuestion.value = null;
           gameState.value = 'event';
-          // ЗАПИСЫВАЕМ, КТО ДОЛЖЕН ПРОПУСТИТЬ СЛЕДУЮЩИЙ ХОД
           await setDoc(gameDocRef, { activeEvent: event, currentQuestion: null, skipTurnFor: selectedTeam.value }, { merge: true });
         } else {
           let qArray = questionBank[event] || questionBank.easy;
-          let availableQuestions = qArray.filter(q => !usedQuestionIds.value.includes(q.id));
+          const usedSet = new Set(usedQuestionIds.value);
+          let availableQuestions = qArray.filter(q => !usedSet.has(q.id));
 
           if (availableQuestions.length === 0) {
-            usedQuestionIds.value = usedQuestionIds.value.filter(id => !qArray.some(q => q.id === id));
+            const filtered = usedQuestionIds.value.filter(id => !qArray.some(q => q.id === id));
+            usedQuestionIds.value = filtered;
             availableQuestions = qArray;
           }
 
@@ -476,6 +569,8 @@ async function answerQuestion(selectedIndex) {
   if (!currentQuestion.value) return;
 
   const isCorrect = selectedIndex === currentQuestion.value.correct;
+  playSound(isCorrect ? 'correct' : 'wrong');
+
   let pointsToAdd = currentQuestion.value.points;
 
   if (activeEvent.value === 'crisis' && !isCorrect) {
@@ -484,7 +579,19 @@ async function answerQuestion(selectedIndex) {
     pointsToAdd = 0;
   }
 
+  // Сохраняем информацию об ответе для отображения
+  const answerInfo = {
+    question: currentQuestion.value.q,
+    options: currentQuestion.value.options,
+    correctIndex: currentQuestion.value.correct,
+    selectedIndex,
+    isCorrect,
+    teamId: Number(selectedTeam.value),
+    points: pointsToAdd
+  };
+
   try {
+    await setDoc(gameDocRef, { lastAnswer: answerInfo }, { merge: true });
     await updateScore(pointsToAdd);
     const gameDoc = await getDoc(gameDocRef);
     if (gameDoc.exists() && gameDoc.data().status === 'finished') {
@@ -496,14 +603,53 @@ async function answerQuestion(selectedIndex) {
   }
 }
 
+async function swapScoresWithLeader() {
+  const leader = sortedTeams.value[0];
+  if (!leader) return;
+
+  const currentTeamId = Number(selectedTeam.value);
+  const leaderId = Number(leader.id);
+
+  if (currentTeamId === leaderId) {
+    await setDoc(gameDocRef, { lastAction: `🔄 Обмен не удался: команда уже лидер!` }, { merge: true });
+    return;
+  }
+
+  const currentTeamRef = doc(db, 'teams', currentTeamId.toString());
+  const leaderTeamRef = doc(db, 'teams', leaderId.toString());
+
+  const currentTeamSnap = await getDoc(currentTeamRef);
+  const leaderTeamSnap = await getDoc(leaderTeamRef);
+
+  if (!currentTeamSnap.exists() || !leaderTeamSnap.exists()) return;
+
+  const currentScore = Number(currentTeamSnap.data().score || 0);
+  const leaderScore = Number(leaderTeamSnap.data().score || 0);
+
+  await updateDoc(currentTeamRef, { score: leaderScore });
+  await updateDoc(leaderTeamRef, { score: currentScore });
+
+  const currentName = getTeamNameById(currentTeamId);
+  const leaderName = getTeamNameById(leaderId);
+  await setDoc(gameDocRef, {
+    lastAction: `🔄 ${currentName} обменялась очками с лидером (${leaderName})! Теперь у ${currentName}: ${leaderScore}, у ${leaderName}: ${currentScore}`
+  }, { merge: true });
+
+  if (leaderScore >= 500 || currentScore >= 500) {
+    await setDoc(gameDocRef, { status: 'finished' }, { merge: true });
+  }
+}
+
 async function spinWheelResult() {
+  await setDoc(gameDocRef, { lastAnswer: null }, { merge: true });
   if (!currentWheelOutcome.value) return;
+  playSound('wheel');
 
   try {
     if (currentWheelOutcome.value.type === 'points') {
       await updateScore(currentWheelOutcome.value.points);
     } else if (currentWheelOutcome.value.type === 'skip') {
-      await passTurn(); 
+      await passTurn();
       return;
     } else if (currentWheelOutcome.value.type === 'swap') {
       await swapScoresWithLeader();
@@ -511,13 +657,8 @@ async function spinWheelResult() {
 
     const gameDoc = await getDoc(gameDocRef);
     if (gameDoc.exists() && gameDoc.data().status === 'finished') {
-      hostScreen.value = 'itogi'; 
-      showEvent.value = false; 
-      activeEvent.value = null; 
-      gameState.value = 'gameover'; 
-      return; 
+      hostScreen.value = 'itogi'; showEvent.value = false; activeEvent.value = null; gameState.value = 'gameover'; return;
     }
-    
     await passTurn();
   } catch (error) {
     console.error("Ошибка в spinWheelResult: ", error);
@@ -533,6 +674,7 @@ async function updateScore(points) {
   await updateDoc(teamRef, { score: newScore });
 
   if (newScore >= 500) {
+    // Звук победы проиграется всем через onSnapshot по статусу 'finished'
     await setDoc(gameDocRef, { status: 'finished' }, { merge: true });
   }
 }
@@ -565,7 +707,7 @@ async function passTurn() {
     currentTurn: nextTurn,
     activeEvent: null,
     currentQuestion: null,
-    skipTurnFor: skipped ? null : skipTurnFor, // Сбрасываем флаг, если пропуск сработал
+    skipTurnFor: skipped ? null : skipTurnFor,
     lastAction: actionText
   }, { merge: true });
 
@@ -577,8 +719,9 @@ async function passTurn() {
   }, 3000);
 }
 
-// ЕДИНСТВЕННАЯ ФУНКЦИЯ resolveEvent (без дублей)
 async function resolveEvent() {
+  await setDoc(gameDocRef, { lastAnswer: null }, { merge: true });
+  if (activeEvent.value === 'skip') playSound('skip');
   await passTurn();
 }
 
@@ -645,6 +788,10 @@ function getEventTitle(type) {
   <!-- ИГРОВОЕ ПОЛЕ -->
   <div v-if="hostScreen === 'bebe'" class="bebe">
     <div class="container-left">
+      <button v-if="hostScreen === 'bebe'" @click="isSoundEnabled = !isSoundEnabled"
+  style="position: fixed; top: 10px; left: 10px; z-index: 100; background: #3A1D29; color: white; border: none; border-radius: 10px; padding: 10px 15px; font-size: 18px; cursor: pointer;">
+  {{ isSoundEnabled ? '🔊 Звук вкл' : '🔇 Звук выкл' }}
+</button>
       <div class="pole">
         <div class="top-row">
           <div class="cell corner pole-start">
@@ -979,19 +1126,46 @@ function getEventTitle(type) {
 
   <!-- МОБИЛЬНЫЕ ЭКРАНЫ -->
   <div class="phone-wrap" v-if="hostScreen !== 'bebe'">
-    <div v-if="gameState === 'welcome'" class="phone-screen screen-welcome">
+        <div v-if="gameState === 'welcome'" class="phone-screen screen-welcome">
       <div class="phone-top">
         <div class="phone-header">Добро пожаловать!</div>
       </div>
-      <div class="phone-body center">
-        <p class="welcome-text">Ожидаем, когда ведущий начнет игру</p>
+
+      <div class="phone-body welcome-body">
+        <p class="welcome-text">Ожидаем, когда ведущий начнёт игру</p>
+
+        <div class="rules-section">
+          <h3>Цель игры:</h3>
+          <p>Первой набрать <b>500 очков</b>. КОМАНДЫ ходят по очереди, бросая кубик.</p>
+
+          <h3>Как ходить</h3>
+          <p>Когда наступает ваш ход, нажмите «Бросить кубик». Фишка переместится на выпавшее число клеток и сработает событие.</p>
+
+          <h3>Вопросы</h3>
+          <p>За правильный ответ команда получает очки. На кризисном вопросе за ошибку очки <b>отнимаются</b>.</p>
+        </div>
+
+        <div class="legend-section">
+          <h3>🗺️ Легенда клеток</h3>
+          <ul>
+            <li><span class="legend-dot" style="background:#A9C35E"></span> Зелёная с «?» — лёгкий вопрос (+10 баллов)</li>
+            <li><span class="legend-dot" style="background:#FFC800"></span> Жёлтая с «???» — средний вопрос (+30 баллов)</li>
+            <li><span class="legend-dot" style="background:#C23D51"></span> Красная с лампочкой — сложный вопрос (+60 баллов)</li>
+            <li><span class="legend-dot" style="background:#946365"></span> Кризис — кризисный вопрос (тяжелый) (+100 баллов, ошибка − 50 баллов)</li>
+            <li><span class="legend-dot" style="background:#946365"></span> Перечёркнутый человечек — пропуск хода</li>
+            <li><span class="legend-dot" style="background:#7BB39B"></span> Колесо фортуны — бонус или штраф</li>
+          </ul>
+        </div>
       </div>
-      <div class="phone-hint"><b>Подсказка:</b> Придумайте, с кем хотите быть в команде!</div>
     </div>
 
     <div v-if="gameState === 'settings'" class="phone-screen screen-settings">
       <div class="phone-top">
         <div class="phone-header small">Время играть!<br>Но перед началом...</div>
+        <button v-if="hostScreen !== 'bebe'" @click="isSoundEnabled = !isSoundEnabled"
+  style="position: fixed; top: 10px; right: 10px; z-index: 100; background: rgba(58,29,41,0.8); color: white; border: none; border-radius: 50%; width: 40px; height: 40px; font-size: 20px; cursor: pointer;">
+  {{ isSoundEnabled ? '🔊' : '🔇' }}
+</button>
       </div>
       <div class="phone-body">
         <p class="label">Как Вас называть?</p>
@@ -1007,6 +1181,10 @@ function getEventTitle(type) {
     </div>
 
     <!-- 3. Ваш бросок -->
+     <button v-if="hostScreen !== 'bebe'" @click="isSoundEnabled = !isSoundEnabled"
+  style="position: fixed; top: 10px; right: 10px; z-index: 100; background: rgba(58,29,41,0.8); color: white; border: none; border-radius: 50%; width: 40px; height: 40px; font-size: 20px; cursor: pointer;">
+  {{ isSoundEnabled ? '🔊' : '🔇' }}
+</button>
     <div v-if="gameState === 'roll'" class="phone-screen screen-roll">
       <div class="phone-top">
         <div class="phone-header small">Ваш бросок!</div>
@@ -1036,6 +1214,10 @@ function getEventTitle(type) {
     <!-- 4. Ожидание хода -->
     <div v-if="gameState === 'wait'" class="phone-screen screen-wait">
       <div class="phone-top">
+        <button v-if="hostScreen !== 'bebe'" @click="isSoundEnabled = !isSoundEnabled"
+  style="position: fixed; top: 10px; right: 10px; z-index: 100; background: rgba(58,29,41,0.8); color: white; border: none; border-radius: 50%; width: 40px; height: 40px; font-size: 20px; cursor: pointer;">
+  {{ isSoundEnabled ? '🔊' : '🔇' }}
+</button>
         <div class="phone-header small">Ожидание хода...</div>
       </div>
       <div class="phone-body center">
@@ -1076,6 +1258,10 @@ function getEventTitle(type) {
 
     <div v-if="gameState === 'results'" class="phone-screen screen-results">
       <div class="phone-top">
+        <button v-if="hostScreen !== 'bebe'" @click="isSoundEnabled = !isSoundEnabled"
+  style="position: fixed; top: 10px; right: 10px; z-index: 100; background: rgba(58,29,41,0.8); color: white; border: none; border-radius: 50%; width: 40px; height: 40px; font-size: 20px; cursor: pointer;">
+  {{ isSoundEnabled ? '🔊' : '🔇' }}
+</button>
         <div class="phone-header small">Результаты</div>
       </div>
       <div class="phone-body center result-body">
@@ -1091,6 +1277,10 @@ function getEventTitle(type) {
 
     <div v-if="gameState === 'event'" class="phone-screen screen-event">
       <div class="phone-top">
+        <button v-if="hostScreen !== 'bebe'" @click="isSoundEnabled = !isSoundEnabled"
+  style="position: fixed; top: 10px; right: 10px; z-index: 100; background: rgba(58,29,41,0.8); color: white; border: none; border-radius: 50%; width: 40px; height: 40px; font-size: 20px; cursor: pointer;">
+  {{ isSoundEnabled ? '🔊' : '🔇' }}
+</button>
         <div class="phone-header small">Событие!</div>
       </div>
       <div class="phone-body center" style="justify-content: flex-start; padding-top: 40px;">
@@ -1118,6 +1308,10 @@ function getEventTitle(type) {
 
     <div v-if="gameState === 'wheel'" class="phone-screen screen-event">
       <div class="phone-top">
+        <button v-if="hostScreen !== 'bebe'" @click="isSoundEnabled = !isSoundEnabled"
+  style="position: fixed; top: 10px; right: 10px; z-index: 100; background: rgba(58,29,41,0.8); color: white; border: none; border-radius: 50%; width: 40px; height: 40px; font-size: 20px; cursor: pointer;">
+  {{ isSoundEnabled ? '🔊' : '🔇' }}
+</button>
         <div class="phone-header small">Колесо фортуны!</div>
       </div>
       <div class="phone-body center">
@@ -1133,6 +1327,10 @@ function getEventTitle(type) {
 
     <div v-if="gameState === 'gameover'" class="phone-screen screen-event">
       <div class="phone-top">
+        <button v-if="hostScreen !== 'bebe'" @click="isSoundEnabled = !isSoundEnabled"
+  style="position: fixed; top: 10px; right: 10px; z-index: 100; background: rgba(58,29,41,0.8); color: white; border: none; border-radius: 50%; width: 40px; height: 40px; font-size: 20px; cursor: pointer;">
+  {{ isSoundEnabled ? '🔊' : '🔇' }}
+</button>
         <div class="phone-header small">Игра окончена!</div>
       </div>
       <div class="phone-body center">
@@ -1408,7 +1606,66 @@ body {
   z-index: 20;
   background-color: #ccc;
 }
+/* Экран ожидания с правилами */
+.welcome-body {
+  justify-content: flex-start;
+  overflow-y: auto;
+  text-align: left;
+  padding-bottom: 10px;
+}
 
+.rules-section, .legend-section {
+  background: rgba(255, 255, 255, 0.25);
+  border-radius: 18px;
+  padding: 12px 14px;
+  margin-top: 12px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.rules-section h3, .legend-section h3 {
+  margin: 0 0 6px 0;
+  color: #3A1D29;
+  font-size: 16px;
+}
+
+.rules-section p {
+  margin: 0 0 8px 0;
+  color: #3A1D29;
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+.legend-section ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.legend-section li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #3A1D29;
+  font-size: 13px;
+  margin-bottom: 6px;
+  line-height: 1.25;
+}
+
+.legend-dot {
+  width: 25px;
+  height: 25px;
+  border-radius: 4px;
+  border: 1px solid #3A1D29;
+  flex-shrink: 0;
+}
+
+/* Чтобы на маленьких экранах всё скроллилось */
+@media (max-width: 1200px) {
+  .welcome-body {
+    overflow-y: auto;
+  }
+}
 @keyframes popIn {
   from {
     transform: scale(0);
@@ -1927,7 +2184,8 @@ body {
   transform: scale(1.05);
   animation: pulse-yellow 2s infinite;
 }
-
+.my-turn { animation: pulse-yellow 2s 3; }
+.pulse-btn { animation: pulse-button 1.5s 3; }
 /* Если ход чужой - темный/спокойный */
 .not-my-turn {
   background-color: rgba(58, 29, 41, 0.8);
