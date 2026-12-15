@@ -483,7 +483,7 @@ onMounted(async () => {
       }
       return;
     }
-
+//dda
     if (data.status === 'playing') {
       const serverTurn = Number(data.currentTurn);
       currentTurn.value = serverTurn;
