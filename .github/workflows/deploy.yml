@@ -10,6 +10,7 @@ on:
 # Права доступа для деплоя на GitHub Pages
 permissions:
   contents: read
+  actions: read
   pages: write
   id-token: write
 
